@@ -2557,7 +2557,7 @@ wheels = [
 
 [[package]]
 name = "reachy-mini-conversation-app"
-version = "1.0.1+xiaobai18"
+version = "1.0.1+xiaobai19"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

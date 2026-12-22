@@ -152,6 +152,29 @@ def test_movement_manager_dozing_rejects_moves_and_wakes_to_breathing() -> None:
     assert manager.get_status()["dozing"] is False
 
 
+def test_muted_start_preserves_first_pose_and_defers_tracking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first command continues from the measured pose without lifting the head."""
+    robot = MagicMock()
+    head_pose = create_head_pose(pitch=20, degrees=True)
+    robot.get_current_head_pose.return_value = head_pose
+    robot.get_current_joint_positions.return_value = ([0.2] + [0.0] * 6, [-2.6, 2.7])
+    manager = MovementManager(robot)
+    monkeypatch.setattr("reachy_mini_conversation_app.moves.threading.Thread", MagicMock())
+    manager.set_dozing(True)
+    manager.start(from_current_pose=True)
+    manager.set_head_tracking(True)
+    now = manager._now()
+    manager._poll_signals(now)
+    head, antennas, yaw = manager._get_primary_pose(now)
+    np.testing.assert_allclose(head, head_pose, atol=1e-6)
+    np.testing.assert_allclose(antennas, [-2.6, 2.7])
+    assert yaw == 0.2
+    robot.start_head_tracking.assert_not_called()
+    manager.set_dozing(False)
+    manager._poll_signals(now + 1.0)
+    robot.start_head_tracking.assert_called_once_with(weight=1.0)
+
+
 def _dozing_handler(monkeypatch: Any, transcript: str) -> Any:
     handler = _session_handler(
         monkeypatch,
@@ -223,6 +246,45 @@ async def test_no_doze_while_recently_active_or_responding(monkeypatch: Any) -> 
     handler._response_done_event.clear()
     await handler._maybe_doze()
     assert not handler.is_dozing
+
+
+@pytest.mark.asyncio
+async def test_unmute_during_session_setup_restores_auto_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unmute while the first session update is in flight cannot leave responses disabled."""
+    handler = _session_handler(monkeypatch, ())
+    handler.on_mic_muted(startup=True)
+    connection = handler.client.realtime.connect()
+    monkeypatch.setattr(handler.client.realtime, "connect", MagicMock(return_value=connection))
+
+    async def unmute(**_kwargs: object) -> None:
+        await handler.wake_up("unmute")
+
+    update = AsyncMock(side_effect=unmute)
+    connection.session.update = update
+    await handler._run_realtime_session()
+    settings = [call.kwargs["session"]["audio"]["input"]["turn_detection"] for call in update.await_args_list]
+    assert [setting["create_response"] for setting in settings] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_injected_prompts_identify_the_system(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Greetings and reminders retain their origin on the user channel."""
+    monkeypatch.setattr(hf_mod, "get_session_greeting_prompt", lambda: "Say hello")
+    handler = _plain_handler()
+    handler.connection = MagicMock()
+    create = AsyncMock()
+    handler.connection.conversation.item.create = create
+    await handler._send_startup_greeting_prompt()
+    await handler._send_startup_greeting_prompt()
+    await handler.say("Reminder")
+    await handler.say("（系统：Already marked）")
+    items = [call.kwargs["item"] for call in create.await_args_list]
+    assert all(item["role"] == "user" for item in items)
+    assert [item["content"][0]["text"] for item in items] == [
+        "（系统：Say hello）",
+        "（系统：Reminder）",
+        "（系统：Already marked）",
+    ]
 
 
 @pytest.mark.asyncio

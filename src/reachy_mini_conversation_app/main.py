@@ -163,8 +163,6 @@ def run(
             logger.error("Please check your configuration and try again.")
             sys.exit(1)
 
-    app_lifecycle.wake_up_if_sleeping(robot, logger)
-
     movement_manager = MovementManager(current_robot=robot, antenna_guard=antenna_guard_enabled())
     speaker_attention: SpeakerAttention | None = None
     if face_follow_enabled():
@@ -219,6 +217,10 @@ def run(
         handler_factory=build_handler,
         startup_voice=startup_settings.voice,
     )
+
+    start_muted = stream_manager.mic_muted
+    if not start_muted:
+        app_lifecycle.wake_up_if_sleeping(robot, logger)
 
     # The page is served immediately, so the API must be live before the slow startup work below.
     if effective_settings_app is not None:
@@ -298,7 +300,7 @@ def run(
         sys.exit(1)
 
     # Each async service → its own thread/loop
-    movement_manager.start()
+    movement_manager.start(from_current_pose=start_muted)
     motor_health: MotorHealthMonitor | None = None
     if motor_watchdog_enabled():
         try:

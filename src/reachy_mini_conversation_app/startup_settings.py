@@ -1,4 +1,4 @@
-"""Helpers for persisting UI-selected startup profile and voice settings."""
+"""Helpers for persisting instance-local microphone, profile and voice settings."""
 
 from __future__ import annotations
 import os
@@ -11,6 +11,34 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 STARTUP_SETTINGS_FILENAME = "startup_settings.json"
+MIC_MUTED_FILENAME = ".mic-muted"
+
+
+def read_mic_muted(instance_path: str | Path | None) -> bool:
+    """Keep the microphone muted if the instance marker cannot be checked."""
+    if instance_path is None:
+        return False
+    try:
+        (Path(instance_path) / MIC_MUTED_FILENAME).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        logger.error("Cannot check microphone setting, keeping microphone muted: %s", exc)
+    return True
+
+
+def write_mic_muted(instance_path: str | Path | None, muted: bool) -> None:
+    """Atomically create or remove an empty marker independent of profile edits."""
+    if instance_path is None:
+        return
+    marker = Path(instance_path) / MIC_MUTED_FILENAME
+    if muted:
+        try:
+            marker.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass
+    else:
+        marker.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
