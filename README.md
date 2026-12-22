@@ -189,6 +189,12 @@ reachy-mini-conversation-app --ui
 The default profile exposes these tools. Use Tools → Tool access to customize any profile.
 Every bundled profile enables `head_tracking` by default; users can still disable it per personality.
 
+During face following, a measured nose-down pitch of 25° pauses tracking and commands a return to 18° at the same yaw.
+After at least three seconds, the app checks for a measured pitch of 22° or less and uses a tracking weight of 0.001
+to observe the face. Full tracking resumes when consecutive camera updates show the face in the top quarter of
+the image for at least half a second or no face for at least one second. A stale camera reading keeps the hold active.
+These are provisional thresholds. Dozing clears the hold and uses its own pose.
+
 | Tool | Action | Dependencies |
 |------|--------|--------------|
 | `dance` | Queue a dance from `reachy_mini_dances_library`. | Core install only. |

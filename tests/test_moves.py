@@ -243,6 +243,7 @@ class _Face:
         self.detected = detected
         self.x = x
         self.y = (0.0 if y is None else y) if detected else None
+        self.ts: float | None = None
 
 
 def _tracking_manager(
@@ -504,10 +505,10 @@ def test_tracking_keeps_going_while_the_head_still_moves_or_is_not_over_to_the_f
     robot.start_head_tracking.assert_not_called()
 
 
-def test_tracking_never_pitches_the_head_past_the_shell_cap() -> None:
-    """Head already past the cap: pause at once (no stillness wait) and hold the capped pose, same yaw, at z=0."""
+def test_shell_limit_backs_off_and_stays_paused_if_the_head_does_not_lift(caplog: pytest.LogCaptureFixture) -> None:
+    """Replay the repeated 29° feedback for 100 minutes without handing the head back every 12 seconds."""
     manager, robot = _tracking_manager(_Face(detected=True, x=0.0, y=0.3))
-    over = create_head_pose(0, 0, 0, 0, np.degrees(TRACK_PITCH_CAP_RAD) + 3, 20, degrees=True)
+    over = create_head_pose(0, 0, 0, 0, 29, 20, degrees=True)
     robot.get_current_head_pose.return_value = over
     now = manager._now()
     manager._guard_limits(now)
@@ -517,18 +518,151 @@ def test_tracking_never_pitches_the_head_past_the_shell_cap() -> None:
     manager.state.current_move = BreathingMove(over, (0.0, 0.0))
     manager.state.move_start_time = now
     head, _, _ = manager._get_primary_pose(now + 0.5)
-    assert head_pitch(head) == pytest.approx(TRACK_PITCH_CAP_RAD, abs=1e-6)
+    assert head_pitch(head) == pytest.approx(np.radians(18), abs=1e-6)
     assert head_yaw(head) == pytest.approx(np.radians(20), abs=1e-6)
     assert np.allclose(head[:3, 3], 0.0)
 
-    # Resumes after the hold; dipping past the cap again straight away doubles the next hold.
-    robot.start_head_tracking.reset_mock()
-    resumed_at = now + LIMIT_HOLD_S
-    manager._guard_limits(resumed_at)
-    robot.start_head_tracking.assert_called_once_with(weight=1.0)
+    for seconds in range(3, 6001, 3):
+        manager._guard_limits(now + seconds)
+    assert caplog.text.count("Head still 29.0° nose-down") == 1
+    robot.start_head_tracking.assert_called_once_with(weight=0.0)
+    assert manager.get_status()["at_limit"] is True
+
+
+@pytest.mark.parametrize("face_gone", [False, True])
+def test_shell_limit_needs_clearance_and_fresh_frames_before_resuming(face_gone: bool) -> None:
+    """A persistent low face, stale frame or brief glimpse cannot restart full tracking."""
+    face = _Face(detected=True, x=0.0, y=0.4)
+    manager, robot = _tracking_manager(face)
+    now = manager._now()
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=29, degrees=True)
+    manager._guard_limits(now)
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=24, degrees=True)
+    manager._guard_limits(now + LIMIT_HOLD_S)
+    robot.start_head_tracking.assert_called_once_with(weight=0.0)
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=20, degrees=True)
+    manager._guard_limits(now + 4)
+    assert 0 < robot.start_head_tracking.call_args.kwargs["weight"] <= 0.01
+    for second in range(5, 6001):
+        face.ts = float(second)
+        manager._guard_limits(now + second)
+    face.y = -0.7
+    face.ts = 6001.0
+    for second in range(6001, 6010):
+        manager._guard_limits(now + second)
+    assert manager.get_status()["at_limit"] is True
+    assert call(weight=1.0) not in robot.start_head_tracking.call_args_list
+
+    face.detected = not face_gone
+    face.y = None if face_gone else -0.7
+    # The SDK publishes face status at 1 Hz. Sampling the same frame at the control rate adds no evidence.
+    for timestamp in (6010.0, 6010.0, 6010.9, 6012.0):
+        face.ts = timestamp
+        manager._guard_limits(now + face.ts)
+        if timestamp == 6010.0:
+            assert manager.get_status()["at_limit"] is True
     assert manager.get_status()["at_limit"] is False
-    manager._guard_limits(resumed_at + 0.1)
-    assert manager._limit_hold_until == pytest.approx(resumed_at + 0.1 + 2 * LIMIT_HOLD_S)
+    robot.start_head_tracking.assert_called_with(weight=1.0)
+    assert robot.start_head_tracking.call_args_list.count(call(weight=1.0)) == 1
+    assert head_pitch(manager._get_primary_pose(now + 6013)[0]) == pytest.approx(np.radians(18))
+
+
+def test_shell_hold_keeps_the_other_axes_of_an_active_move() -> None:
+    """Pitch protection must not snap an in-progress turn back to the previous yaw."""
+    manager, robot = _tracking_manager(_Face(detected=False))
+    now = manager._now()
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=29, yaw=20)
+    manager._body_turn_until = now + 2
+    manager.state.current_move = _FakeMove(create_head_pose(z=0.005, roll=5, pitch=26, yaw=32))
+    manager.state.move_start_time = now
+    manager._guard_limits(now)
+    head, _, _ = manager._get_primary_pose(now + 0.1)
+    assert np.allclose(head, create_head_pose(z=0.005, roll=5, pitch=18, yaw=32))
+
+
+def test_shell_hold_rechecks_pitch_and_discards_stale_camera_history() -> None:
+    """Clear observations from before a fresh dip or gap cannot release the hold."""
+    face = _Face(detected=True, x=0, y=-0.7)
+    manager, robot = _tracking_manager(face)
+    now = manager._now()
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=28)
+    manager._guard_limits(now)
+    for tick, pitch, stamp in [(3, 19, None), (4, 19, 10.0), (5, 24, 11.0), (6, 19, 11.5), (10, 19, 15.5)]:
+        robot.get_current_head_pose.return_value = create_head_pose(pitch=pitch)
+        face.ts = stamp
+        manager._guard_limits(now + tick)
+        assert manager.get_status()["at_limit"] is True
+    face.ts = 16.5
+    manager._guard_limits(now + 11)
+    assert manager.get_status()["at_limit"] is False
+
+
+def test_shell_guard_uses_head_feedback_even_when_face_status_is_unavailable() -> None:
+    """Face status and ordinary body-turn exclusions must not veto a measured nose-down limit."""
+    manager, robot = _tracking_manager(_Face(detected=False))
+    now = manager._now()
+    robot.get_tracked_face.side_effect = TimeoutError("no camera status")
+    manager._guard_limits(now)
+    manager._body_turn_until = now + 2
+    manager._guard_limits(now + 0.1)
+    robot.get_tracked_face.assert_called_once()
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=29)
+    manager._guard_limits(now + 0.2)
+    robot.get_current_head_pose.return_value = np.full((4, 4), np.nan)
+    manager._guard_limits(now + 4)
+    robot.start_head_tracking.assert_called_once_with(weight=0.0)
+    assert manager.get_status()["at_limit"] is True
+    manager._handle_command("set_head_tracking", False, now + 5)
+    manager._guard_limits(now + 10)
+    assert manager.get_status()["at_limit"] is False
+    robot.stop_head_tracking.assert_called_once()
+    robot.start_head_tracking.assert_called_once_with(weight=0.0)
+
+
+def test_shell_hold_survives_missing_feedback_and_a_failed_handoff() -> None:
+    """An unavailable camera or failed SDK call leaves the head protected until a clean retry."""
+    face = _Face(detected=False)
+    manager, robot = _tracking_manager(face)
+    now = manager._now()
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=29)
+    manager._guard_limits(now)
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=19)
+    manager._guard_limits(now + 3)
+    manager._guard_limits(now + 4)  # no frame timestamp
+    face.ts = 8.0
+    manager._guard_limits(now + 5)
+    robot.start_head_tracking.side_effect = [None, RuntimeError("disconnected")]
+    face.ts = 9.0
+    manager._guard_limits(now + 6)
+    assert manager.get_status()["at_limit"] is True
+    robot.start_head_tracking.side_effect = None
+    robot.start_head_tracking.reset_mock()
+    manager._guard_limits(now + 7)
+    robot.start_head_tracking.assert_not_called()
+    for tick in range(10, 14):
+        face.ts = float(tick + 3)
+        manager._guard_limits(now + tick)
+    assert manager.get_status()["at_limit"] is False
+    robot.start_head_tracking.assert_called_with(weight=1.0)
+
+
+def test_speech_and_voice_cannot_bypass_shell_hold_but_doze_cancels_it() -> None:
+    """A turn or speech handoff must not restore full tracking while the head is still down."""
+    manager, robot = _tracking_manager(_Face(detected=True, x=0.0, y=0.4))
+    now = manager._now()
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=29, degrees=True)
+    manager._guard_limits(now)
+    manager._handle_command("set_speaking", True, now + 1)
+    manager._handle_command("set_speaking", False, now + 2)
+    manager._handle_command("look_toward", np.radians(45), now + 3)
+    assert manager.get_status()["turning"] is False
+    assert manager.get_status()["at_limit"] is True
+    robot.start_head_tracking.assert_called_once_with(weight=0.0)
+    manager._handle_command("set_dozing", True, now + 4)
+    manager._guard_limits(now + 60)
+    assert manager.get_status()["at_limit"] is False
+    robot.stop_head_tracking.assert_called_once()
+    robot.start_head_tracking.assert_called_once_with(weight=0.0)
 
 
 def test_the_shell_cap_applies_even_when_the_tracker_has_lost_the_face() -> None:
