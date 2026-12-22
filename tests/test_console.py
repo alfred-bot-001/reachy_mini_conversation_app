@@ -167,6 +167,7 @@ async def test_muted_restart_blocks_first_frame_and_greeting_until_unmuted(
     stream._asyncio_loop = asyncio.get_running_loop()
     reply = await asyncio.to_thread(_rpc_call, app, "conversation.mic", {"muted": False})
     assert reply["result"] == {"muted": False}
+    movement.resume_muted_start.assert_called_once_with()
     assert not handler.is_dozing and handler._turn_detection()["create_response"] is True
     movement.set_dozing.assert_called_with(False)
     await handler._send_startup_greeting_prompt()
@@ -187,6 +188,36 @@ def test_mic_rpc_keeps_muted_on_invalid_input_or_storage_failure(tmp_path: Path)
     assert _rpc_call(app, "conversation.mic", {"muted": None})["error"]["code"] == -32602
     assert _rpc_call(app, "conversation.mic", {"muted": False})["error"]["data"]["reason"] == "save_failed"
     assert stream.mic_muted
+    stream.handler.deps.movement_manager.cancel_muted_wake.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_mute_during_startup_wake_cancels_pending_unmute(tmp_path: Path) -> None:
+    """A newer mute takes precedence while the daemon confirms motor status."""
+    marker = tmp_path / ".mic-muted"
+    marker.touch()
+    app = FastAPI()
+    handler = MagicMock()
+    handler.wake_up = AsyncMock()
+    started = threading.Event()
+    confirmed = threading.Event()
+
+    def prepare() -> bool:
+        started.set()
+        return confirmed.wait(2)
+
+    handler.deps.movement_manager.resume_muted_start.side_effect = prepare
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app, instance_path=str(tmp_path))
+    stream._init_settings_ui_if_needed()
+    stream._asyncio_loop = asyncio.get_running_loop()
+    pending = asyncio.create_task(asyncio.to_thread(_rpc_call, app, "conversation.mic", {"muted": False}))
+    await _wait_until(started.is_set)
+    await asyncio.to_thread(_rpc_call, app, "conversation.mic", {"muted": True})
+    confirmed.set()
+    assert (await pending)["error"]["data"]["reason"] == "cancelled"
+    assert marker.exists() and stream.mic_muted
+    handler.deps.movement_manager.cancel_muted_wake.assert_called_once_with()
+    handler.wake_up.assert_not_awaited()
 
 
 def test_manual_doze_during_mute_survives_unmute(tmp_path: Path) -> None:
@@ -201,6 +232,47 @@ def test_manual_doze_during_mute_survives_unmute(tmp_path: Path) -> None:
     assert _rpc_call(app, "conversation.doze", {"dozing": True})["result"] == {"dozing": True}
     assert _rpc_call(app, "conversation.mic", {"muted": False})["result"] == {"muted": False}
     handler.wake_up.assert_not_awaited()
+    handler.deps.movement_manager.resume_muted_start.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "method,params",
+    [
+        ("conversation.mic", {"muted": False}),
+        ("conversation.doze", {"dozing": False}),
+    ],
+)
+def test_blocked_wake_preserves_doze_and_saved_mute(tmp_path: Path, method: str, params: dict[str, bool]) -> None:
+    """A failed motor check keeps the audio gate closed across restarts."""
+    marker = tmp_path / ".mic-muted"
+    marker.touch()
+    app = FastAPI()
+    handler = MagicMock()
+    handler.wake_up = AsyncMock()
+    handler.deps.movement_manager.resume_muted_start.return_value = False
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app, instance_path=str(tmp_path))
+    stream._init_settings_ui_if_needed()
+    assert _rpc_call(app, method, params)["error"]["data"]["reason"] == "motors_unavailable"
+    assert stream.mic_muted and marker.is_file()
+    handler.wake_up.assert_not_awaited()
+
+
+def test_explicit_wake_while_muted_does_not_open_mic(tmp_path: Path) -> None:
+    """The wake button can restore the parked pose independently of the microphone."""
+    marker = tmp_path / ".mic-muted"
+    marker.touch()
+    app = FastAPI()
+    handler = MagicMock()
+    handler.wake_up = AsyncMock()
+    handler.is_dozing = False
+    handler.deps.movement_manager.resume_muted_start.return_value = True
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app, instance_path=str(tmp_path))
+    stream._init_settings_ui_if_needed()
+    assert _rpc_call(app, "conversation.doze", {"dozing": False})["result"] == {"dozing": False}
+    handler.wake_up.assert_awaited_once_with("console")
+    assert stream.mic_muted and marker.is_file()
+    assert _rpc_call(app, "conversation.mic", {"muted": False})["result"] == {"muted": False}
+    handler.deps.movement_manager.resume_muted_start.assert_called_once_with()
 
 
 def test_doze_reports_and_toggles_over_rpc() -> None:

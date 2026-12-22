@@ -117,6 +117,8 @@ In the Apps runtime, `conversation.mic` saves mute by atomically creating an emp
 
 On a muted restart Reachy skips the SDK wake-up and greeting, settles into doze from its current pose, and discards microphone frames locally from the first sample. It also rejects `conversation.say` while muted. Unmuting resumes normal conversation without a delayed greeting, unless you explicitly chose to stay asleep. This controls the app's input stream. It does not change hardware volume.
 
+If a muted startup finds the motors disabled in the SDK sleep pose, the app suspends motion commands. An explicit unmute or manual wake can restore torque once, without the SDK wake sound. The app checks the daemon heartbeat, control mode, reported faults, thermal hold and measured pose. It waits for confirmation before raising the head from the measured position. A failed check leaves the microphone muted and the robot parked. A manual wake alone keeps the microphone muted.
+
 The realtime backend receives startup greetings and `conversation.say` instructions as user messages marked with `（系统：…）` so it can separate them from human speech.
 
 ### Hugging Face Connection Modes
