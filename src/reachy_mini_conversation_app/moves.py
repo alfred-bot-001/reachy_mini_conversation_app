@@ -18,8 +18,8 @@ Design overview
   head, and when the head stops short of the face (a joint limit) tracking pauses
   and the pose is held instead of straining, with a retry a little later. Nose-down
   the limit is the body shell, not a joint: past `TRACK_PITCH_CAP_RAD` tracking is
-  paused at once and the head held at the cap (the daemon's IK would happily go on
-  to ~52°, straight into the shell). The body
+  paused at once and the head backed off. Full tracking waits for measured
+  clearance and fresh camera frames showing the low target has cleared. The body
   follows only a settled, centred face, rests between turns and never swings
   straight back the other way.
 - A lost face leaves the head where it is: before the daemon would recentre it on
@@ -119,8 +119,16 @@ LIMIT_HOLD_MAX_S = 12.0
 LIMIT_RETRY_WINDOW_S = 1.5  # stuck again this soon after a hold: hold twice as long next time
 # Shell cap: nose-down, the head meets the body shell long before the daemon's IK gives up (~52° at z=0), and
 # the daemon tracker aims straight at the face with nothing in between. Past this pitch, tracking is paused
-# at once (no stillness wait) and the head is held at the cap, same yaw, until the usual limit hold expires.
+# at once. Leave room for the measured pitch to differ from the commanded pose by several degrees.
 TRACK_PITCH_CAP_RAD = math.radians(25)  # provisional until measured on the robot
+SHELL_BACKOFF_RAD = math.radians(18)
+SHELL_CLEAR_RAD = math.radians(22)
+# Zero pauses detection too. A small blend keeps new observations coming without giving the tracker the head.
+SHELL_OBSERVE_WEIGHT = 0.001
+# The daemon adds 15° of nose-down trim. Wait for the face to be well above the image centre.
+SHELL_CLEAR_FACE_Y = -0.5
+SHELL_CLEAR_S = 0.5
+SHELL_MAX_FRAME_GAP_S = 2.0  # The SDK publishes face status at 1 Hz, independently of the control loop.
 # Doze antennas: the SDK's sleep pose folds them to ±3.05 rad, right on the mechanical stop, and holding there
 # overloaded the left antenna motor on 2026-11-05 (torque cut, error latched until a power cycle). Stop short.
 DOZE_ANTENNAS_RAD = 2.9
@@ -304,6 +312,34 @@ def clone_full_body_pose(pose: FullBodyPose) -> FullBodyPose:
 
 
 @dataclass
+class _ShellHold:
+    """Require consecutive fresh observations after backing away from the shell."""
+
+    observing: bool = False
+    warned: bool = False
+    last_frame: float | None = None
+    clear_since: float | None = None
+    detected: bool = False
+
+    def cleared(self, ts: float | None, detected: bool, y: float | None) -> bool:
+        # Camera timestamps come from the daemon's clock. Never count repeated reads of a cached frame.
+        if ts is None or not math.isfinite(ts):
+            self.clear_since = None
+            return False
+        if self.last_frame is not None and ts <= self.last_frame:
+            return False
+        if self.last_frame is None or ts - self.last_frame > SHELL_MAX_FRAME_GAP_S or detected != self.detected:
+            self.clear_since = None
+        self.last_frame, self.detected = ts, detected
+        if detected and (y is None or not math.isfinite(y) or y > SHELL_CLEAR_FACE_Y):
+            self.clear_since = None
+            return False
+        if self.clear_since is None:
+            self.clear_since = ts
+        return ts - self.clear_since >= (SHELL_CLEAR_S if detected else FACE_LOST_HOLD_S)
+
+
+@dataclass
 class MovementState:
     """State tracking for the movement system."""
 
@@ -429,6 +465,7 @@ class MovementManager:
         self._still_since: tuple[float, NDArray[np.float64]] | None = None
         self._limit_anchor: NDArray[np.float64] | None = None  # pose held while tracking is paused at a limit
         self._limit_hold_until: float | None = None
+        self._shell_hold: _ShellHold | None = None
         self._limit_hold_s = LIMIT_HOLD_S
         self._limit_retry_until: float | None = None
         self._listening_debounce_s = 0.15
@@ -674,6 +711,8 @@ class MovementManager:
             if self._is_speaking == speaking:
                 return
             self._is_speaking = speaking
+            if self._shell_hold is not None:
+                return  # do not replace the retreat pose or resume the tracker on speech end
             try:
                 if speaking and self.current_robot.get_tracked_face(wait=False).detected:
                     # Pause only once a face is locked, else speech blocks acquisition.
@@ -693,7 +732,13 @@ class MovementManager:
 
     def _look_toward(self, yaw: float, current_time: float) -> None:
         """Turn toward a voice away from the tracked face; with no face in view, stay put (worker thread only)."""
-        if not self._head_tracking or self._dozing or self._is_speaking or self._turn_until is not None:
+        if (
+            not self._head_tracking
+            or self._dozing
+            or self._is_speaking
+            or self._turn_until is not None
+            or self._shell_hold is not None
+        ):
             return
         if current_time - self._last_turn_time < TURN_COOLDOWN_S:
             return
@@ -773,6 +818,9 @@ class MovementManager:
         self._still_since = None
         self._limit_anchor = None
         self._limit_hold_until = None
+        self._shell_hold = None
+        self._limit_hold_s = LIMIT_HOLD_S
+        self._limit_retry_until = None
         self._watch_anchor = None
         self._face_seen_at = None
 
@@ -921,10 +969,52 @@ class MovementManager:
             math.degrees(target_body_yaw),
         )
 
+    def _check_shell_clearance(self, hold: _ShellHold, current_time: float) -> None:
+        """Keep the retreat pose until both the measured head and the camera allow a handoff."""
+        try:
+            pose = self.current_robot.get_current_head_pose()
+            if not np.isfinite(pose).all():
+                raise ValueError("invalid head pose")
+            pitch = head_pitch(pose)
+            if pitch > SHELL_CLEAR_RAD and not hold.warned:
+                logger.warning(
+                    "Head still %.1f° nose-down after backing off, waiting for %.0f° or less before tracking",
+                    math.degrees(pitch),
+                    math.degrees(SHELL_CLEAR_RAD),
+                )
+                hold.warned = True
+            if self._is_speaking or pitch > SHELL_CLEAR_RAD:
+                hold.clear_since = None
+                return
+            if not hold.observing:
+                self.current_robot.start_head_tracking(weight=SHELL_OBSERVE_WEIGHT)
+                hold.observing = True
+                return
+            face = self.current_robot.get_tracked_face(wait=False)
+            if not hold.cleared(face.ts, face.detected, face.y):
+                return
+            # Discard the low-weight aim so a new full-weight frame cannot blend from an old low target.
+            self.current_robot.start_head_tracking(weight=0.0)
+            hold.observing = False
+            self.current_robot.start_head_tracking(weight=1.0)
+        except Exception as e:
+            logger.warning("Cannot check or resume tracking at the shell limit: %s", e)
+            self._limit_hold_until = current_time + LIMIT_HOLD_S
+            hold.clear_since = None
+            return
+        self._watch_anchor = self._limit_anchor
+        self._limit_anchor = None
+        self._limit_hold_until = None
+        self._shell_hold = None
+        logger.info("Head clear of the shell, resuming face tracking")
+
     def _guard_limits(self, current_time: float) -> None:
         """Stop straining against a joint limit: hold still while the head can't reach the face, retry later."""
         if self._limit_hold_until is not None:
             if current_time < self._limit_hold_until:
+                return
+            if self._shell_hold is not None:
+                self._check_shell_clearance(self._shell_hold, current_time)
                 return
             self._limit_hold_until = None
             self._watch_anchor = self._limit_anchor  # held until the tracker sees the face again
@@ -938,27 +1028,36 @@ class MovementManager:
             except Exception as e:
                 logger.warning("Could not resume head tracking after holding at a limit: %s", e)
             return
-        if not self._tracking_live() or self._body_turn_until is not None:
+        if not self._tracking_live():
             self._still_since = None
             return
         try:
-            face = self.current_robot.get_tracked_face(wait=False)
             head_pose = self.current_robot.get_current_head_pose()
-            body_yaw = self._present_body_yaw()
         except Exception as e:
             logger.warning("Cannot check the tracking limits, robot state unavailable: %s", e)
             self._still_since = None
             return
         pitch = head_pitch(head_pose)
         if pitch >= TRACK_PITCH_CAP_RAD:
-            # Nose-down into the shell: stop at the cap right now, whether or not a face is still in view.
-            capped = create_head_pose(0, 0, 0, 0, TRACK_PITCH_CAP_RAD, head_yaw(head_pose), degrees=False)
+            # The measured pose can still be over the cap even if the face just left the frame.
+            retreat = create_head_pose(0, 0, 0, 0, SHELL_BACKOFF_RAD, head_yaw(head_pose), degrees=False)
             self._hold_at_limit(
-                capped,
+                retreat,
                 current_time,
-                "Head %.0f° nose-down, past the %.0f° shell cap"
-                % (math.degrees(pitch), math.degrees(TRACK_PITCH_CAP_RAD)),
+                "Head %.0f° nose-down at the %.0f° shell cap, backing off to %.0f°"
+                % (math.degrees(pitch), math.degrees(TRACK_PITCH_CAP_RAD), math.degrees(SHELL_BACKOFF_RAD)),
+                shell=True,
             )
+            return
+        if self._body_turn_until is not None:
+            self._still_since = None
+            return
+        try:
+            face = self.current_robot.get_tracked_face(wait=False)
+            body_yaw = self._present_body_yaw()
+        except Exception as e:
+            logger.warning("Cannot check face and body position at a joint limit: %s", e)
+            self._still_since = None
             return
         if not face.detected or face.x is None or face.y is None:
             self._still_since = None
@@ -982,9 +1081,14 @@ class MovementManager:
             head_pose, current_time, "Face at (%.2f, %.2f) but the head stopped short" % (face.x, face.y)
         )
 
-    def _hold_at_limit(self, anchor: NDArray[np.float64], current_time: float, reason: str) -> None:
-        """Pause the tracker and hold ``anchor`` for the limit hold time (doubling when stuck again at once)."""
-        if self._limit_retry_until is not None and current_time < self._limit_retry_until:
+    def _hold_at_limit(
+        self, anchor: NDArray[np.float64], current_time: float, reason: str, *, shell: bool = False
+    ) -> None:
+        """Pause the tracker and hold the anchor. Only ordinary joint limits retry on a timer."""
+        if shell:
+            self._limit_hold_s = LIMIT_HOLD_S
+            self._limit_retry_until = None
+        elif self._limit_retry_until is not None and current_time < self._limit_retry_until:
             self._limit_hold_s = min(self._limit_hold_s * 2, LIMIT_HOLD_MAX_S)
         try:
             self.current_robot.start_head_tracking(weight=0.0)
@@ -993,9 +1097,13 @@ class MovementManager:
             self._still_since = None
             return
         self._limit_anchor = anchor
+        self._shell_hold = _ShellHold() if shell else None
         self._limit_hold_until = current_time + self._limit_hold_s
         self._still_since = None
-        logger.info("%s; holding still for %.0fs", reason, self._limit_hold_s)
+        if shell:
+            logger.info("%s, waiting for clearance", reason)
+        else:
+            logger.info("%s; holding still for %.0fs", reason, self._limit_hold_s)
 
     def _finish_turn(self, current_time: float) -> None:
         """Hand the head back to the tracker once a turn toward a voice has played out."""
@@ -1179,6 +1287,12 @@ class MovementManager:
                 head_pose = anchor.copy()
             elif isinstance(move, EmotionQueueMove):
                 head_pose = compose_world_offset(anchor, head_pose)
+            if self._shell_hold is not None and head_pitch(head_pose) > SHELL_BACKOFF_RAD:
+                # Clip just the pitch of active gestures and turns. Keep their translation, roll and yaw.
+                roll = math.atan2(head_pose[2, 1], head_pose[2, 2])
+                head_pose[:3, :3] = create_head_pose(
+                    roll=roll, pitch=SHELL_BACKOFF_RAD, yaw=head_yaw(head_pose), degrees=False
+                )[:3, :3]
         # Only goto moves place the body; recorded choreography swings around wherever it is, idling holds it.
         if isinstance(move, GotoQueueMove):
             self._held_body_yaw = body_yaw
