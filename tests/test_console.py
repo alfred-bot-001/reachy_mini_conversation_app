@@ -17,12 +17,15 @@ from reachy_mini_conversation_app.config import HF_AVAILABLE_VOICES, config
 from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.startup_settings import (
     StartupSettings,
+    write_startup_settings,
     load_startup_settings_into_runtime,
 )
+from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.personality_routes import (
     RouteError,
     build_personality_ops,
 )
+from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 
 
 def _rpc_call(app: FastAPI, method: str, params: Any = None) -> dict[str, Any]:
@@ -107,6 +110,97 @@ def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
 
     # headless streams keep the mic live
     assert LocalStream(MagicMock(), robot)._mic_muted is False
+
+
+@pytest.mark.asyncio
+async def test_muted_restart_blocks_first_frame_and_greeting_until_unmuted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A saved mute survives profile changes, restart and backend replacement."""
+    robot = MagicMock()
+    robot.media.get_input_audio_samplerate.return_value = 16000
+    original_app = FastAPI()
+    original = LocalStream(MagicMock(), robot, settings_app=original_app, instance_path=str(tmp_path))
+    original._init_settings_ui_if_needed()
+    assert _rpc_call(original_app, "conversation.mic", {"muted": True})["result"] == {"muted": True}
+    write_startup_settings(tmp_path, profile="example", voice=None)
+
+    app = FastAPI()
+    movement = MagicMock()
+    deps = ToolDependencies(reachy_mini=robot, movement_manager=movement)
+    first = HuggingFaceRealtimeHandler(deps)
+    stream = LocalStream(
+        first,
+        robot,
+        settings_app=app,
+        instance_path=str(tmp_path),
+        handler_factory=lambda _voice: HuggingFaceRealtimeHandler(deps),
+    )
+    assert first.is_dozing and stream.mic_muted
+    movement.set_dozing.assert_called_once_with(True)
+    stream._init_settings_ui_if_needed()
+    broadcast = MagicMock()
+    monkeypatch.setattr(stream._rpc, "broadcast_threadsafe", broadcast)
+    assert _rpc_call(app, "conversation.mic")["result"] == {"muted": True}
+    handler = stream._build_handler_for_current_backend()
+    assert isinstance(handler, HuggingFaceRealtimeHandler) and handler.is_dozing
+    assert handler._turn_detection()["create_response"] is False
+    connection = MagicMock()
+    connection.input_audio_buffer.append = AsyncMock()
+    connection.conversation.item.create = AsyncMock()
+    connection.session.update = AsyncMock()
+    handler.connection = connection
+
+    def one_frame() -> np.ndarray:
+        stream._stop_event.set()
+        return np.full(320, 20000, dtype=np.int16)
+
+    robot.media.get_audio_sample.side_effect = one_frame
+    await stream.record_loop()
+    connection.input_audio_buffer.append.assert_not_awaited()
+    broadcast.assert_not_called()
+    await handler._send_startup_greeting_prompt()
+    assert _rpc_call(app, "conversation.say", {"text": "test"})["error"]["data"]["reason"] == "muted"
+    connection.conversation.item.create.assert_not_awaited()
+    assert handler._pending_responses.empty() and handler.is_dozing
+
+    stream._asyncio_loop = asyncio.get_running_loop()
+    reply = await asyncio.to_thread(_rpc_call, app, "conversation.mic", {"muted": False})
+    assert reply["result"] == {"muted": False}
+    assert not handler.is_dozing and handler._turn_detection()["create_response"] is True
+    movement.set_dozing.assert_called_with(False)
+    await handler._send_startup_greeting_prompt()
+    connection.conversation.item.create.assert_not_awaited()
+    stream._stop_event.clear()
+    await stream.record_loop()
+    connection.input_audio_buffer.append.assert_awaited_once()
+    assert not LocalStream(MagicMock(), robot, instance_path=str(tmp_path)).mic_muted
+
+
+def test_mic_rpc_keeps_muted_on_invalid_input_or_storage_failure(tmp_path: Path) -> None:
+    """A failed write cannot open the audio gate or report success."""
+    app = FastAPI()
+    marker = tmp_path / ".mic-muted"
+    marker.mkdir()
+    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app, instance_path=str(tmp_path))
+    stream._init_settings_ui_if_needed()
+    assert _rpc_call(app, "conversation.mic", {"muted": None})["error"]["code"] == -32602
+    assert _rpc_call(app, "conversation.mic", {"muted": False})["error"]["data"]["reason"] == "save_failed"
+    assert stream.mic_muted
+
+
+def test_manual_doze_during_mute_survives_unmute(tmp_path: Path) -> None:
+    """Explicit doze takes precedence over automatically resuming after restart."""
+    (tmp_path / ".mic-muted").touch()
+    app = FastAPI()
+    handler = MagicMock()
+    handler.fall_asleep = AsyncMock()
+    handler.wake_up = AsyncMock()
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app, instance_path=str(tmp_path))
+    stream._init_settings_ui_if_needed()
+    assert _rpc_call(app, "conversation.doze", {"dozing": True})["result"] == {"dozing": True}
+    assert _rpc_call(app, "conversation.mic", {"muted": False})["result"] == {"muted": False}
+    handler.wake_up.assert_not_awaited()
 
 
 def test_doze_reports_and_toggles_over_rpc() -> None:

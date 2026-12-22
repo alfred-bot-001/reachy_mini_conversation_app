@@ -1464,11 +1464,18 @@ class MovementManager:
         )
         stats.reset()
 
-    def start(self) -> None:
+    def start(self, *, from_current_pose: bool = False) -> None:
         """Start the worker thread that drives the 100 Hz control loop."""
         if self._thread is not None and self._thread.is_alive():
             logger.warning("Move worker already running; start() ignored")
             return
+        if from_current_pose:
+            # A muted restart can already be in the doze pose. Never unfold to neutral first.
+            joints, antennas = self.current_robot.get_current_joint_positions()
+            head = self.current_robot.get_current_head_pose()
+            self._held_body_yaw = float(joints[0])
+            self._last_commanded_pose = (head.copy(), (float(antennas[0]), float(antennas[1])), self._held_body_yaw)
+            self._listening_antennas = self._last_commanded_pose[1]
         self._stop_event.clear()
         self._thread = threading.Thread(target=self.working_loop, daemon=True)
         self._thread.start()

@@ -111,6 +111,14 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 | `REACHY_MINI_MOTOR_LOG_DIR` | Where the rotating `motor_health.jsonl` temperature log (with the motion state at each sample) is written. Defaults to `~/workspace-agent/agent-data/reachy-mini/motor-health`. |
 | `REACHY_MINI_ANTENNA_GUARD` | Yield a blocked antenna before its motor overloads, on by default. Every control tick the commanded antenna position is compared with the one the daemon reports; when they sit more than 9° apart, the gap stops shrinking and the antenna stands still for 0.5 s, the antenna is judged blocked (caught on the shell or a cable, or held by a hand). It is then commanded to stay 2.5° short of where it stopped, a WARNING `Antenna left blocked at … rad on the way to … rad; yielding for 3s (attempt 1/3)` is logged, and the original target is retried after 3 s, 6 s and 12 s; after three stalls it holds until the pose changes (waking, dozing). Without it an XL330 that keeps pushing trips its Overload protection within seconds, cuts its own torque and latches the error until the robot is power-cycled, which is what happened to the left antenna on 2026-11-05 while folding into the doze pose. The doze pose now folds the antennas to ±2.9 rad instead of the SDK's ±3.05 rad, which sits on the mechanical stop. `/status` lists the held antennas under `antenna_blocked`. Set to `0` to disable. |
 
+### Microphone mute
+
+In the Apps runtime, `conversation.mic` saves mute by atomically creating an empty `.mic-muted` file beside `startup_settings.json`. Unmuting removes it. A new instance starts live. A launch without an instance directory keeps the setting in memory only.
+
+On a muted restart Reachy skips the SDK wake-up and greeting, settles into doze from its current pose, and discards microphone frames locally from the first sample. It also rejects `conversation.say` while muted. Unmuting resumes normal conversation without a delayed greeting, unless you explicitly chose to stay asleep. This controls the app's input stream. It does not change hardware volume.
+
+The realtime backend receives startup greetings and `conversation.say` instructions as user messages marked with `（系统：…）` so it can separate them from human speech.
+
 ### Hugging Face Connection Modes
 
 Use the built-in Hugging Face server through the app-managed Space proxy. This is the default for a new install; set it explicitly only when you want to switch back from a saved local endpoint:

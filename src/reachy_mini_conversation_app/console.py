@@ -40,7 +40,12 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_instructions
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32
-from reachy_mini_conversation_app.startup_settings import read_startup_settings, write_startup_settings
+from reachy_mini_conversation_app.startup_settings import (
+    read_mic_muted,
+    write_mic_muted,
+    read_startup_settings,
+    write_startup_settings,
+)
 from reachy_mini_conversation_app.tools.core_tools import initialize_tools
 from reachy_mini_conversation_app.tool_space_routes import register_tool_space_methods
 from reachy_mini_conversation_app.personality_routes import (
@@ -128,8 +133,8 @@ class LocalStream:
         self._settings_app: Optional[FastAPI] = settings_app
         self._instance_path: Optional[str] = instance_path
         self._settings_initialized = False
-        self._asyncio_loop = None
-        self._mic_muted = False  # mic starts live; the UI toggles it via the settings API
+        self._asyncio_loop: asyncio.AbstractEventLoop | None = None
+        self._mic_muted = read_mic_muted(instance_path)
         self._backend_connection_state = "not_started"
         self._backend_error: str | None = None
         self._backend_retry_delay = BACKEND_RETRY_DELAY_SECONDS
@@ -142,11 +147,35 @@ class LocalStream:
         self._last_level_emit: dict[str, float] = {}
         self._install_handler(handler)
 
+    @property
+    def mic_muted(self) -> bool:
+        """Return whether microphone input is blocked."""
+        return self._mic_muted
+
     def _install_handler(self, handler: ConversationHandler) -> None:
         """Set the active handler and wire LocalStream-owned helpers into it."""
+        self._resume_on_unmute = self._mic_muted
+        if self._mic_muted:
+            handler.on_mic_muted(startup=True)
         self.handler = handler
         self.handler._clear_queue = self.clear_audio_queue
         self._attach_observers_to_handler()
+
+    async def _set_mic_muted(self, muted: bool) -> None:
+        # Close the gate before persisting a mute. Open it only after a successful unmute.
+        if muted:
+            self._mic_muted = True
+            self.handler.on_mic_muted(startup=False)
+        try:
+            write_mic_muted(self._instance_path, muted)
+        except OSError as exc:
+            logger.error("Failed to persist microphone state: %s", exc)
+            raise JsonRpcError("could not save microphone state", reason="save_failed") from exc
+        self._mic_muted = muted
+        if not muted and self._resume_on_unmute:
+            self._resume_on_unmute = False
+            await self.handler.wake_up("unmute")
+        logger.info("Microphone %s via /rpc", "muted" if muted else "unmuted")
 
     def _attach_observers_to_handler(self) -> None:
         """Wire the handler's activity + transcript observers to JSON-RPC pushes."""
@@ -632,6 +661,8 @@ class LocalStream:
             text = str(params.get("text", "")).strip()
             if not text:
                 raise JsonRpcError("say requires 'text'", reason="invalid_params", code=-32602)
+            if self._mic_muted:
+                raise JsonRpcError("microphone is muted", reason="muted")
             if not self.handler._is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
             self.clear_audio_queue()  # barge in if mid-utterance
@@ -648,10 +679,17 @@ class LocalStream:
             return {"ok": True}
 
         @rpc.method("conversation.mic")  # type: ignore[untyped-decorator]
-        def _rpc_mic(params: dict[str, object]) -> dict[str, object]:
+        async def _rpc_mic(params: dict[str, object]) -> dict[str, object]:
             if "muted" in params:
-                self._mic_muted = bool(params["muted"])
-                logger.info("Microphone %s via /rpc", "muted" if self._mic_muted else "unmuted")
+                muted = params["muted"]
+                if not isinstance(muted, bool):
+                    raise JsonRpcError("muted must be a boolean", reason="invalid_params", code=-32602)
+                # Keep wake-up session updates and handler rebuilds on the same loop.
+                loop = self._asyncio_loop
+                if loop is not None and loop.is_running() and loop is not asyncio.get_running_loop():
+                    await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self._set_mic_muted(muted), loop))
+                else:
+                    await self._set_mic_muted(muted)
             return {"muted": self._mic_muted}
 
         @rpc.method("conversation.doze")  # type: ignore[untyped-decorator]
@@ -666,6 +704,7 @@ class LocalStream:
                     await fall_asleep()
                 else:
                     await wake_up("console")
+                self._resume_on_unmute = False
                 logger.info("Doze %s via /rpc", "entered" if params["dozing"] else "left")
             return {"dozing": bool(getattr(handler, "is_dozing", False))}
 
@@ -854,7 +893,7 @@ class LocalStream:
         async def runner() -> None:
             # Capture loop for cross-thread personality actions
             loop = asyncio.get_running_loop()
-            self._asyncio_loop = loop  # type: ignore[assignment]
+            self._asyncio_loop = loop
             # Connect the backend first so it overlaps the warmup and audio config below.
             handler_task = asyncio.create_task(self._run_handler_startup_loop(), name="realtime-handler")
             self._tasks = [handler_task]
@@ -945,8 +984,9 @@ class LocalStream:
         logger.debug(f"Audio recording started at {input_sample_rate} Hz")
 
         while not self._stop_event.is_set():
+            muted = self._mic_muted
             audio_frame = self._robot.media.get_audio_sample()
-            if audio_frame is not None and not self._mic_muted:
+            if audio_frame is not None and not muted and not self._mic_muted:
                 await self.handler.receive((input_sample_rate, audio_frame))
                 self._emit_level("user", audio_frame)
             await asyncio.sleep(0)  # avoid busy loop

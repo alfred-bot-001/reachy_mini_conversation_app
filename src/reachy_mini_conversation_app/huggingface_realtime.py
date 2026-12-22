@@ -71,6 +71,13 @@ _RESPONSE_DONE_TIMEOUT: Final[float] = 30.0
 _RESPONSE_REJECTION_RETRY_DELAY: Final[float] = 0.5
 
 
+def _system_prompt(text: str) -> str:
+    """Identify injected instructions on the realtime user-message channel."""
+    if text.startswith(("（系统：", "(系统:", "（系统:", "(系统：")):
+        return text
+    return f"（系统：{text}）"
+
+
 class InputTranscriptChunksByItem(BaseModel):
     """Current item_id and its accumulated deltas. Only one item at a time."""
 
@@ -301,6 +308,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             if drowsy_over:
                 logger.info("Nobody engaged after the noise; dozing off again")
             await self.fall_asleep()
+
+    def on_mic_muted(self, *, startup: bool) -> None:
+        """Suppress even a pending greeting when mute arrives during connection setup."""
+        self._startup_greeting_sent = True
+        if startup:
+            self._doze.doze()
+            self.deps.movement_manager.set_dozing(True)
 
     async def fall_asleep(self) -> None:
         """Tuck the head, hold still, and stop answering until called by name."""
@@ -548,7 +562,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             item={
                 "type": "message",
                 "role": "user",
-                "content": [{"type": "input_text", "text": text}],
+                "content": [{"type": "input_text", "text": _system_prompt(text)}],
             },
         )
         self._mark_activity("say")
@@ -572,7 +586,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     "content": [
                         {
                             "type": "input_text",
-                            "text": greeting_prompt,
+                            "text": _system_prompt(greeting_prompt),
                         },
                     ],
                 },
@@ -810,6 +824,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             connect_kwargs["extra_query"] = self._realtime_connect_query
         async with self.client.realtime.connect(**connect_kwargs) as conn:
             try:
+                initially_dozing = self._doze.dozing
                 session_config = self._get_session_config(tool_specs)
                 await conn.session.update(session=session_config)
                 logger.info(
@@ -828,6 +843,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
             # Manage events received from the realtime server.
             self.connection = conn
+            if self._doze.dozing != initially_dozing:
+                # A console unmute during the first session.update had no connection to update yet.
+                await self._send_turn_detection()
             try:
                 self._connected_event.set()
             except Exception:

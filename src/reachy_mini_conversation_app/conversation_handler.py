@@ -149,6 +149,16 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         ...
 
     @abstractmethod
+    def on_mic_muted(self, *, startup: bool) -> None:
+        """Suppress any pending greeting and restore doze on muted startup."""
+        ...
+
+    @abstractmethod
+    async def wake_up(self, reason: str, lazy: bool = False) -> None:
+        """Exit doze and resume conversation."""
+        ...
+
+    @abstractmethod
     async def say(self, text: str) -> None:
         """Make the robot speak ``text`` now (injected turn; not verbatim TTS).
 
