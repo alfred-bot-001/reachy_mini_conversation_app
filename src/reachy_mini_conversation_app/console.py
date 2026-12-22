@@ -135,6 +135,9 @@ class LocalStream:
         self._settings_initialized = False
         self._asyncio_loop: asyncio.AbstractEventLoop | None = None
         self._mic_muted = read_mic_muted(instance_path)
+        self._check_startup_motors = self._mic_muted
+        self._wake_pending = False
+        self._wake_cancelled = False
         self._backend_connection_state = "not_started"
         self._backend_error: str | None = None
         self._backend_retry_delay = BACKEND_RETRY_DELAY_SECONDS
@@ -161,18 +164,49 @@ class LocalStream:
         self.handler._clear_queue = self.clear_audio_queue
         self._attach_observers_to_handler()
 
+    async def _prepare_explicit_wake(self) -> None:
+        if not self._check_startup_motors:
+            return
+        if self._wake_pending:
+            raise JsonRpcError("wake already in progress", reason="busy")
+        self._wake_pending = True
+        self._wake_cancelled = False
+        movement = self.handler.deps.movement_manager
+        try:
+            ready = await asyncio.to_thread(movement.resume_muted_start)
+            if self._wake_cancelled:
+                movement.cancel_muted_wake()
+                raise JsonRpcError("wake cancelled", reason="cancelled")
+        except asyncio.CancelledError:
+            await asyncio.to_thread(movement.cancel_muted_wake)
+            raise
+        except (OSError, RuntimeError, AssertionError, ValueError) as exc:
+            logger.warning("Could not resume after muted startup: %s", exc)
+            raise JsonRpcError("could not restore motion", reason="motors_unavailable") from exc
+        finally:
+            self._wake_pending = False
+        if not ready:
+            logger.warning("Wake blocked: startup motor state could not be safely restored")
+            raise JsonRpcError("check robot motor state before waking", reason="motors_unavailable")
+
     async def _set_mic_muted(self, muted: bool) -> None:
         # Close the gate before persisting a mute. Open it only after a successful unmute.
         if muted:
+            self._wake_cancelled = True
             self._mic_muted = True
             self.handler.on_mic_muted(startup=False)
+        elif self._resume_on_unmute:
+            await self._prepare_explicit_wake()
         try:
             write_mic_muted(self._instance_path, muted)
         except OSError as exc:
+            if not muted and self._check_startup_motors and self._resume_on_unmute:
+                self.handler.deps.movement_manager.cancel_muted_wake()
             logger.error("Failed to persist microphone state: %s", exc)
             raise JsonRpcError("could not save microphone state", reason="save_failed") from exc
         self._mic_muted = muted
         if not muted and self._resume_on_unmute:
+            self._check_startup_motors = False
             self._resume_on_unmute = False
             await self.handler.wake_up("unmute")
         logger.info("Microphone %s via /rpc", "muted" if muted else "unmuted")
@@ -700,9 +734,14 @@ class LocalStream:
                 fall_asleep, wake_up = getattr(handler, "fall_asleep", None), getattr(handler, "wake_up", None)
                 if fall_asleep is None or wake_up is None:
                     raise JsonRpcError("doze not supported by this backend", reason="unsupported")
-                if bool(params["dozing"]):
+                if not isinstance(params["dozing"], bool):
+                    raise JsonRpcError("dozing must be a boolean", reason="invalid_params", code=-32602)
+                if params["dozing"]:
+                    self._wake_cancelled = True
                     await fall_asleep()
                 else:
+                    await self._prepare_explicit_wake()
+                    self._check_startup_motors = False
                     await wake_up("console")
                 self._resume_on_unmute = False
                 logger.info("Doze %s via /rpc", "entered" if params["dozing"] else "left")

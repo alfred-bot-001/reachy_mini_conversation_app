@@ -60,9 +60,10 @@ from numpy.typing import NDArray
 
 from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
+from reachy_mini.io.protocol import DaemonState, MotorControlMode, RobotBackendStatus
 from reachy_mini.motion.move import Move
 from reachy_mini.reachy_mini import SLEEP_HEAD_POSE
-from reachy_mini.utils.interpolation import compose_world_offset, linear_pose_interpolation
+from reachy_mini.utils.interpolation import compose_world_offset, distance_between_poses, linear_pose_interpolation
 from reachy_mini_conversation_app.attention import wrap_angle
 from reachy_mini_conversation_app.antenna_guard import AntennaStallGuard
 from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove, DanceQueueMove, EmotionQueueMove
@@ -133,6 +134,10 @@ SHELL_MAX_FRAME_GAP_S = 2.0  # The SDK publishes face status at 1 Hz, independen
 # overloaded the left antenna motor on 2026-11-05 (torque cut, error latched until a power cycle). Stop short.
 DOZE_ANTENNAS_RAD = 2.9
 DOZE_ANTENNAS_JOINT_POSITIONS = (-DOZE_ANTENNAS_RAD, DOZE_ANTENNAS_RAD)
+# The SDK daemon's is_at_sleep_pose() radius, in millimetres plus degrees.
+SLEEP_POSE_TOLERANCE = 10.0
+STATUS_MAX_AGE_S = 3.0
+WAKE_RISE_S = 2.0
 # Antennas placed on request (the set_antennas tool) are held there, through breathing and head moves, until
 # released or until the robot dozes off. Each change eases over this long by default.
 ANTENNA_HOLD_BLEND_S = 1.2
@@ -442,6 +447,11 @@ class MovementManager:
         self._dozing = False  # true while holding the doze pose; new moves are rejected
         self._requested_dozing = False  # what the conversation last asked for, restored after a thermal hold
         self._thermal_hold = False
+        self._parked = False
+        self._can_enable_on_wake = False
+        self._resume_pose: FullBodyPose | None = None
+        self._wake_lock = threading.Lock()
+        self._thermal_stop = threading.Event()
         self._turn_until: float | None = None  # end of a turn toward a voice; tracking resumes then
         self._last_turn_time = -TURN_COOLDOWN_S
         self._voice_check: tuple[float, float] | None = None  # (turn end, world yaw of the voice) awaiting a face
@@ -559,6 +569,9 @@ class MovementManager:
 
     def set_thermal_hold(self, hold: bool) -> None:
         """Rest in the doze pose while motors are hot, ignoring wake-ups until released (thread-safe)."""
+        if hold:
+            self._thermal_stop.set()
+            self._can_enable_on_wake = False
         self._command_queue.put(("thermal_hold", hold))
 
     def set_antennas(self, antennas: Tuple[float, float], duration: float = ANTENNA_HOLD_BLEND_S) -> None:
@@ -687,6 +700,8 @@ class MovementManager:
                 self._set_dozing(False, current_time, lazy=True)
         elif command == "thermal_hold":
             self._thermal_hold = bool(payload)
+            if not self._thermal_hold:
+                self._thermal_stop.clear()
             self._set_dozing(self._thermal_hold or self._requested_dozing, current_time)
         elif command == "look_toward":
             self._look_toward(float(payload), current_time)
@@ -707,6 +722,8 @@ class MovementManager:
         elif command == "set_speaking":
             if not self._head_tracking or self._dozing:
                 return
+            if self._turn_until is not None and isinstance(self.state.current_move, BreathingMove):
+                return  # let the rise from the parked pose finish before enabling tracking
             speaking = bool(payload)
             if self._is_speaking == speaking:
                 return
@@ -1148,6 +1165,15 @@ class MovementManager:
         """Enter or leave the doze pose (worker thread only)."""
         if self._dozing == dozing:
             return
+        resuming = self._parked and not dozing
+        if resuming:
+            if self._resume_pose is None:
+                return
+            self._last_commanded_pose = self._resume_pose
+            self._held_body_yaw = self._resume_pose[2]
+            self._listening_antennas = self._resume_pose[1]
+            self._resume_pose = None
+            self._parked = False
         head, antennas, _ = clone_full_body_pose(self._last_commanded_pose)
         self._dozing = dozing
         self.move_queue.clear()
@@ -1171,12 +1197,16 @@ class MovementManager:
             self.state.current_move = BreathingMove(
                 interpolation_start_pose=head,
                 interpolation_start_antennas=antennas,
-                interpolation_duration=2.0,
+                interpolation_duration=WAKE_RISE_S,
             )
             self._breathing_active = True
             self.state.update_activity()
             logger.info("Waking up from doze")
         self.state.move_start_time = current_time
+        if resuming:
+            # Keep the tracker and pitch guard out of the initial rise from the SDK sleep pose.
+            self._turn_until = current_time + WAKE_RISE_S
+            return
         if self._head_tracking:
             try:
                 if dozing:
@@ -1464,6 +1494,86 @@ class MovementManager:
         )
         stats.reset()
 
+    def _measured_pose(self) -> FullBodyPose:
+        joints, antennas = self.current_robot.get_current_joint_positions()
+        head = self.current_robot.get_current_head_pose()
+        return head.copy(), (float(antennas[0]), float(antennas[1])), float(joints[0])
+
+    @staticmethod
+    def _in_sleep_pose(pose: FullBodyPose) -> bool:
+        head, antennas, yaw = pose
+        return (
+            distance_between_poses(head, SLEEP_HEAD_POSE)[2] <= SLEEP_POSE_TOLERANCE
+            and np.allclose(antennas, DOZE_ANTENNAS_JOINT_POSITIONS, atol=0.2)
+            and math.isfinite(yaw)
+        )
+
+    def _healthy_motor_mode(self, *, wait: bool = False) -> MotorControlMode | None:
+        try:
+            status = self.current_robot.client.get_status(wait=wait, timeout=2.0)
+        except (TimeoutError, AssertionError, OSError, RuntimeError) as exc:
+            logger.warning("Cannot verify motor state: %s", exc)
+            return None
+        backend = status.backend_status
+        if (
+            status.state != DaemonState.RUNNING
+            or status.error
+            or not isinstance(backend, RobotBackendStatus)
+            or not backend.ready
+            or backend.error
+            or backend.last_alive is None
+            or not 0 <= time.time() - backend.last_alive <= STATUS_MAX_AGE_S
+            or backend.control_loop_stats.get("nb_error", 0) != 0
+            or self._thermal_stop.is_set()
+            or self._thermal_hold
+            or self._stop_event.is_set()
+        ):
+            return None
+        return MotorControlMode(backend.motor_control_mode)
+
+    def resume_muted_start(self) -> bool:
+        """On an explicit wake, restore torque once only for a healthy, parked startup."""
+        with self._wake_lock:
+            if self._thread is None or not self._thread.is_alive():
+                return False
+            mode = self._healthy_motor_mode()
+            if not self._parked:
+                return mode is MotorControlMode.Enabled
+            if not self._can_enable_on_wake or mode != MotorControlMode.Disabled:
+                return False
+            self._can_enable_on_wake = False
+            if not self._in_sleep_pose(self._measured_pose()) or self._thermal_stop.is_set():
+                return False
+            # The SDK pins the measured joints before enabling torque. Keep target writes
+            # suspended until a fresh daemon status confirms it and the worker starts the rise.
+            try:
+                self.current_robot.enable_motors()
+                # Status is published at 1 Hz. The first update may predate the command.
+                for _ in range(2):
+                    mode = self._healthy_motor_mode(wait=True)
+                    if mode is MotorControlMode.Enabled:
+                        break
+                    if mode is not MotorControlMode.Disabled:
+                        return False
+                else:
+                    return False
+                pose = self._measured_pose()
+                if not self._in_sleep_pose(pose):
+                    return False
+                self._resume_pose = pose
+                return True
+            finally:
+                if self._resume_pose is None:
+                    self.current_robot.disable_motors()
+
+    def cancel_muted_wake(self) -> None:
+        """Undo a prepared wake if the user cancels or unmute cannot be saved."""
+        with self._wake_lock:
+            self._can_enable_on_wake = False
+            if self._parked and self._resume_pose is not None:
+                self._resume_pose = None
+                self.current_robot.disable_motors()
+
     def start(self, *, from_current_pose: bool = False) -> None:
         """Start the worker thread that drives the 100 Hz control loop."""
         if self._thread is not None and self._thread.is_alive():
@@ -1471,11 +1581,18 @@ class MovementManager:
             return
         if from_current_pose:
             # A muted restart can already be in the doze pose. Never unfold to neutral first.
-            joints, antennas = self.current_robot.get_current_joint_positions()
-            head = self.current_robot.get_current_head_pose()
-            self._held_body_yaw = float(joints[0])
-            self._last_commanded_pose = (head.copy(), (float(antennas[0]), float(antennas[1])), self._held_body_yaw)
+            self._last_commanded_pose = self._measured_pose()
+            self._held_body_yaw = self._last_commanded_pose[2]
             self._listening_antennas = self._last_commanded_pose[1]
+            mode = self._healthy_motor_mode()
+            self._parked = mode != MotorControlMode.Enabled
+            self._can_enable_on_wake = mode == MotorControlMode.Disabled and self._in_sleep_pose(
+                self._last_commanded_pose
+            )
+            if self._parked:
+                logger.info(
+                    "Muted startup: target writes paused, eligible for explicit wake: %s", self._can_enable_on_wake
+                )
         self._stop_event.clear()
         self._thread = threading.Thread(target=self.working_loop, daemon=True)
         self._thread.start()
@@ -1581,6 +1698,7 @@ class MovementManager:
 
         loop_count = 0
         prev_loop_start = self._now()
+        next_park_check = prev_loop_start + 0.5
         print_interval_loops = max(1, int(self.target_frequency * 2))
         freq_stats = self._freq_stats
 
@@ -1594,6 +1712,21 @@ class MovementManager:
 
             # 1) Poll external commands
             self._poll_signals(loop_start)
+            if self._parked:
+                # Revoke the startup permission if another controller took over and then disabled torque.
+                if self._can_enable_on_wake and loop_start >= next_park_check and self._wake_lock.acquire(False):
+                    try:
+                        next_park_check = loop_start + 0.5
+                        if self._healthy_motor_mode() in (
+                            MotorControlMode.Enabled,
+                            MotorControlMode.GravityCompensation,
+                        ):
+                            self._can_enable_on_wake = False
+                            logger.info("Motor mode changed while parked, cancelling deferred enable")
+                    finally:
+                        self._wake_lock.release()
+                self._stop_event.wait(self.target_period)
+                continue
 
             # 2) Manage the primary move queue (start new move, end finished move, breathing)
             self._update_primary_motion(loop_start)

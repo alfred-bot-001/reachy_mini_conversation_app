@@ -2,6 +2,8 @@
 
 import time
 import asyncio
+import threading
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,6 +11,7 @@ import numpy as np
 import pytest
 
 from reachy_mini.utils import create_head_pose
+from reachy_mini.io.protocol import DaemonState, MotorControlMode, RobotBackendStatus
 from reachy_mini.reachy_mini import SLEEP_HEAD_POSE, SLEEP_ANTENNAS_JOINT_POSITIONS
 from tests.test_huggingface_realtime import _FakeEvent, _make_fake_realtime_client
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
@@ -152,9 +155,155 @@ def test_movement_manager_dozing_rejects_moves_and_wakes_to_breathing() -> None:
     assert manager.get_status()["dozing"] is False
 
 
+def _motor_status(mode: MotorControlMode) -> SimpleNamespace:
+    return SimpleNamespace(
+        state=DaemonState.RUNNING,
+        error=None,
+        backend_status=RobotBackendStatus(
+            motor_control_mode=mode, ready=True, last_alive=time.time(), control_loop_stats={"nb_error": 0}
+        ),
+    )
+
+
+def _sleeping_robot() -> MagicMock:
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = SLEEP_HEAD_POSE.copy()
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, DOZE_ANTENNAS_JOINT_POSITIONS)
+    robot.client.get_status.return_value = _motor_status(MotorControlMode.Disabled)
+    return robot
+
+
+def test_parked_start_waits_for_explicit_wake_and_a_confirmed_enable() -> None:
+    """The parked loop sends no targets, then rises from the actual sleep pose once."""
+    robot = _sleeping_robot()
+    manager = MovementManager(robot)
+    first_target = threading.Event()
+    robot.set_target.side_effect = lambda **kwargs: first_target.set()
+    manager.set_dozing(True)
+    manager.set_head_tracking(True)
+    manager.start(from_current_pose=True)
+    try:
+        assert not first_target.wait(0.08)
+        robot.enable_motors.assert_not_called()
+        # A second, slightly different sleep pose was measured while torque was off.
+        parked = SLEEP_HEAD_POSE.copy()
+        parked[2, 3] -= 0.002
+        robot.get_current_head_pose.return_value = parked
+        robot.get_current_joint_positions.return_value = ([0.03] + [0.0] * 6, [-2.92, 2.93])
+        robot.client.get_status.side_effect = [
+            _motor_status(MotorControlMode.Disabled),
+            _motor_status(MotorControlMode.Disabled),
+            _motor_status(MotorControlMode.Enabled),
+        ]
+        assert manager.resume_muted_start()
+        robot.enable_motors.assert_called_once_with()
+        robot.wake_up.assert_not_called()
+        robot.set_target.assert_not_called()
+        manager.set_dozing(False)
+        assert first_target.wait(1.0)
+        target = robot.set_target.call_args_list[0].kwargs
+        np.testing.assert_allclose(target["head"], parked, atol=0.001)
+        np.testing.assert_allclose(target["antennas"], [-2.92, 2.93])
+        assert target["body_yaw"] == 0.03
+        robot.start_head_tracking.assert_not_called()
+        assert not manager.get_status()["at_limit"]
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "manual_disable",
+        "moved",
+        "antennas",
+        "thermal_hold",
+        "not_ready",
+        "stale",
+        "backend_error",
+        "daemon_error",
+        "loop_error",
+        "gravity",
+        "timeout",
+        "unknown_at_start",
+    ],
+)
+def test_parked_start_refuses_unknown_or_unsafe_wake(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    """A later disable, missing telemetry or fault never authorizes enabling torque."""
+    robot = _sleeping_robot()
+    if fault == "manual_disable":
+        robot.client.get_status.return_value = _motor_status(MotorControlMode.Enabled)
+    if fault == "unknown_at_start":
+        robot.client.get_status.return_value.backend_status = None
+    manager = MovementManager(robot)
+    monkeypatch.setattr("reachy_mini_conversation_app.moves.threading.Thread", MagicMock())
+    manager.set_dozing(True)
+    manager.start(from_current_pose=True)
+    manager._poll_signals(manager._now())
+    status = _motor_status(MotorControlMode.Disabled)
+    robot.client.get_status.return_value = status
+    if fault == "moved":
+        robot.get_current_head_pose.return_value = np.eye(4)
+    elif fault == "antennas":
+        robot.get_current_joint_positions.return_value = ([0.0] * 7, (0.0, 0.0))
+    elif fault == "thermal_hold":
+        manager.set_thermal_hold(True)
+    elif fault == "not_ready":
+        status.backend_status.ready = False
+    elif fault == "stale":
+        status.backend_status.last_alive -= 60
+    elif fault == "backend_error":
+        status.backend_status.error = "motor fault"
+    elif fault == "daemon_error":
+        status.state = DaemonState.ERROR
+    elif fault == "loop_error":
+        status.backend_status.control_loop_stats["nb_error"] = 1
+    elif fault == "gravity":
+        status.backend_status.motor_control_mode = MotorControlMode.GravityCompensation
+    elif fault == "timeout":
+        robot.client.get_status.side_effect = TimeoutError()
+    assert not manager.resume_muted_start()
+    robot.enable_motors.assert_not_called()
+    robot.wake_up.assert_not_called()
+    assert manager.get_status()["dozing"]
+
+
+def test_manual_control_after_park_revokes_deferred_enable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A controller taking the motors and disabling them again invalidates a parked startup."""
+    robot = _sleeping_robot()
+    manager = MovementManager(robot)
+    monkeypatch.setattr("reachy_mini_conversation_app.moves.threading.Thread", MagicMock())
+    manager.set_dozing(True)
+    manager.start(from_current_pose=True)
+    robot.client.get_status.return_value = _motor_status(MotorControlMode.Enabled)
+    monkeypatch.setattr(manager, "_now", MagicMock(side_effect=[0.0, 1.0]))
+    monkeypatch.setattr(manager._stop_event, "wait", lambda _delay: manager._stop_event.set())
+    manager.working_loop()
+    manager._stop_event.clear()
+    robot.client.get_status.return_value = _motor_status(MotorControlMode.Disabled)
+    assert not manager.resume_muted_start()
+    robot.enable_motors.assert_not_called()
+
+
+def test_unconfirmed_enable_returns_to_limp_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lost acknowledgement leaves the motors parked, with no second enable."""
+    robot = _sleeping_robot()
+    manager = MovementManager(robot)
+    monkeypatch.setattr("reachy_mini_conversation_app.moves.threading.Thread", MagicMock())
+    manager.set_dozing(True)
+    manager.start(from_current_pose=True)
+    manager._poll_signals(manager._now())
+    assert not manager.resume_muted_start()
+    assert not manager.resume_muted_start()
+    robot.enable_motors.assert_called_once_with()
+    robot.disable_motors.assert_called_once_with()
+    assert manager.get_status()["dozing"]
+
+
 def test_muted_start_preserves_first_pose_and_defers_tracking(monkeypatch: pytest.MonkeyPatch) -> None:
     """The first command continues from the measured pose without lifting the head."""
     robot = MagicMock()
+    robot.client.get_status.return_value = _motor_status(MotorControlMode.Enabled)
     head_pose = create_head_pose(pitch=20, degrees=True)
     robot.get_current_head_pose.return_value = head_pose
     robot.get_current_joint_positions.return_value = ([0.2] + [0.0] * 6, [-2.6, 2.7])
@@ -170,6 +319,8 @@ def test_muted_start_preserves_first_pose_and_defers_tracking(monkeypatch: pytes
     np.testing.assert_allclose(antennas, [-2.6, 2.7])
     assert yaw == 0.2
     robot.start_head_tracking.assert_not_called()
+    assert manager.resume_muted_start()
+    robot.enable_motors.assert_not_called()
     manager.set_dozing(False)
     manager._poll_signals(now + 1.0)
     robot.start_head_tracking.assert_called_once_with(weight=1.0)
